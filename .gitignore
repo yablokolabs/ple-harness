@@ -1,0 +1,21 @@
+# Local secrets and runs
+.env
+.env.*
+*.local.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.uv/
+
+# Dev-set output that is not the committed submit set
+runs/
+*.log
+
+# OS
+.DS_Store
+
+# NOTE: artifacts/ is committed on purpose. Do not ignore it.
