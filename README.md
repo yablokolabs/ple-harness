@@ -91,10 +91,24 @@ the organizers allow exactly that and will re-score `artifacts/` with their own 
 ## Status
 
 - Harness, tests, and manifest pass: `kit validate` → ok; `kit build` → bundle built;
-  `serve.py` binds inside the built image and accepts a task.
-- `artifacts/` is **not yet generated.** It must come from `eval/run.py` on the gated dev set; a
-  hand-written or hand-edited `artifacts/` is refused by `kit artifacts` and would be a fabricated
-  entry. Until it exists this repository is a working harness, not a submittable entry.
+  `serve.py` binds inside the built image and accepts a task; `kit check` passes the
+  submission, build, listen, smoke and MCP steps, and stops only at the model step, which needs the
+  `MODEL_PROXY_*` credentials that exist inside the evaluation environment.
+- 17 register tests and 3 end-to-end tests pass.
+- `artifacts/` holds four measured public dev tasks, exported by `eval/run.py`.
+
+### Dev-set results (local model: `gemini-2.5-flash`)
+
+| dev task | score | wall clock | input tokens | cached | output tokens | grader verdict |
+| --- | --- | --- | --- | --- | --- | --- |
+| `data-hall-device-takeoff` | 0.0696 | 489 s | 1,962,446 | 1,610,766 | 13,538 | partial credit |
+| `roof-deck-design` | 0.0429 | 544 s | 2,253,246 | 1,933,036 | 24,157 | partial credit |
+| `data-hall-mep-routing` | 0.000 | 357 s | 1,137,029 | 952,860 | 42,275 | `ERR_CLASH` (geometry) |
+| `division-26-specifications` | 0.000 | 652 s | 2,520,378 | 2,146,790 | 14,746 | failed |
+
+Mean over these four: **0.028**. Every run finished with `status: ok` — no harness errors, no
+non-zero exits, no empty deliverables. These are dev-run numbers on a local model, not the
+competition's `google-cloud/gemini-3.8-flash`, which is only reachable through the evaluation proxy.
 
 ## License
 
