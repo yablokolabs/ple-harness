@@ -62,6 +62,12 @@ class NumberTest(unittest.TestCase):
         self.assertTrue(register.same_number(1204.0, 1200))
         self.assertFalse(register.same_number(1500.0, 1200))
 
+    def test_nan_is_not_a_match(self):
+        """A NaN or zero/inf result must compare false, never raise."""
+        self.assertFalse(register.same_number(float("nan"), 1200.0))
+        self.assertFalse(register.same_number(float("inf"), 1200.0))
+        self.assertTrue(register.same_number(0.0, 0.0))
+
     def test_evaluate_is_sandboxed(self):
         """Arithmetic works; code execution does not."""
         self.assertEqual(register.evaluate("(1200*1.5)+340"), 2140.0)
@@ -103,6 +109,14 @@ class VerifierTest(unittest.TestCase):
             self.rows(), {self.MEMO: "Clear width looks adequate."}
         )
         self.assertEqual(checks[0]["severity"], register.FAIL)
+
+    def test_zero_threshold_passes(self):
+        """A zero threshold is a real value, not a missing one."""
+        checks = register.check(
+            self.rows(threshold="0", unit="mm"),
+            {self.MEMO: "Permitted deviation is 0 mm."},
+        )
+        self.assertEqual(checks[0]["severity"], register.PASS)
 
     def test_arithmetic_mismatch_fails(self):
         """A formula that does not reproduce the stated value fails."""

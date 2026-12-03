@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import os
 import re
 import sys
@@ -204,7 +205,11 @@ async def solve(session) -> str:
 
     await run_turns(session, messages, tools, mcp, WORK_TURNS, deadline=0.45)
     files = await read_deliverables(session, rows)
-    checks = register.check(rows, files) + register.unit_warnings(files)
+    checks = (
+        register.check(rows, files)
+        + register.unit_warnings(files)
+        + await schema_checks(session, rows)
+    )
 
     for round_no in range(1, REPAIR_ROUNDS + 1):
         failing = [c for c in checks if c["severity"] == register.FAIL]
@@ -219,7 +224,11 @@ async def solve(session) -> str:
         })
         await run_turns(session, messages, tools, mcp, REPAIR_TURNS, deadline=0.12)
         files = await read_deliverables(session, rows)
-        checks = register.check(rows, files) + register.unit_warnings(files)
+        checks = (
+            register.check(rows, files)
+            + register.unit_warnings(files)
+            + await schema_checks(session, rows)
+        )
 
     summary = await summarize(session, rows, checks, register_error, started)
     await session.log(
@@ -392,15 +401,19 @@ async def call_model(session, messages: list[dict], tools=None, effort=True) -> 
     reasoning = os.environ.get("REASONING_EFFORT")
     if effort and reasoning:
         kwargs["reasoning_effort"] = reasoning
-    for attempt in (1, 2, 3):
+    backoff = (5, 20, 45, 90)
+    for attempt in range(len(backoff) + 1):
         try:
             response = await client.chat.completions.create(**kwargs)
             break
         except openai.APIError as exc:
-            if attempt == 3:
+            # A rate limit or an overloaded provider is the common case here and
+            # it clears on its own; a short retry spends the task budget on the
+            # same request instead of finishing the work.
+            if attempt == len(backoff):
                 raise
             await session.log(f"harness: model error ({str(exc)[:200]}), retrying")
-            await asyncio.sleep(3 * attempt)
+            await asyncio.sleep(backoff[attempt])
     usage = getattr(response, "usage", None)
     if usage is not None:
         with contextlib.suppress(Exception):
@@ -443,19 +456,33 @@ def islice_messages(messages: list[dict]) -> list[dict]:
     return out
 
 
+def extras(obj, skip: tuple[str, ...] = ()) -> dict:
+    """Returns provider-specific fields that must be echoed back unchanged.
+
+    Gemini attaches a thought signature to every tool call in
+    `extra_content.google.thought_signature` and rejects the conversation on the
+    next request if it is missing, so these cannot simply be rebuilt.
+    """
+    found = getattr(obj, "model_extra", None) or {}
+    return {k: v for k, v in found.items() if v is not None and k not in skip}
+
+
 def to_dict(message) -> dict:
     """Converts an SDK assistant message into the dict the next request needs."""
     out = {"role": "assistant", "content": message.content or ""}
+    out.update(extras(message, skip=("role", "content", "tool_calls")))
     calls = []
     for call in getattr(message, "tool_calls", None) or []:
-        calls.append({
+        item = {
             "id": call.id,
             "type": "function",
             "function": {
                 "name": call.function.name,
                 "arguments": call.function.arguments or "{}",
             },
-        })
+        }
+        item.update(extras(call, skip=("id", "type", "function")))
+        calls.append(item)
     if calls:
         out["tool_calls"] = calls
     return out
@@ -494,6 +521,17 @@ async def run_turns(session, messages, tools, mcp, max_turns: int, deadline: flo
             })
 
 
+def seconds(value, default: float, cap: float) -> float:
+    """Coerces a model-supplied timeout into seconds, tolerating NaN and junk."""
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed) or parsed <= 0:
+        return default
+    return min(parsed, cap)
+
+
 def _reserve_seconds(session, fraction: float) -> float:
     """Returns how many seconds to hold back before later phases."""
     left = session.time_left()
@@ -522,7 +560,7 @@ async def dispatch(session, mcp, call: dict) -> str:
         if name == "bash":
             result = await session.exec(
                 args.get("command") or "true",
-                timeout_sec=min(int(args.get("timeout_sec") or 120), 600),
+                timeout_sec=seconds(args.get("timeout_sec"), 120, 600),
             )
             tail = " [output truncated]" if result.get("truncated") else ""
             return clip(f"exit {result.get('exit_code')}{tail}\n{result.get('output') or ''}")
@@ -697,6 +735,102 @@ TEXT_EXTENSIONS = {
     ".txt", ".md", ".csv", ".json", ".yaml", ".yml", ".py", ".html", ".xml",
     ".ifc", ".tsv", ".log",
 }
+
+
+IFC_CHECK = '''
+import json
+import sys
+
+import ifcopenshell
+import ifcopenshell.validate
+
+try:
+    model = ifcopenshell.open(sys.argv[1])
+except Exception as exc:  # noqa: BLE001 - reported, not raised
+    print(json.dumps({"open_error": str(exc)}))
+    raise SystemExit(0)
+
+logger = ifcopenshell.validate.json_logger()
+ifcopenshell.validate.validate(model, logger)
+rows = []
+for item in logger.statements:
+    if isinstance(item, dict):
+        level = str(item.get("level", "")).lower()
+        message = str(item.get("message", ""))
+    else:
+        level, message = "error", str(item)
+    rows.append({"level": level, "message": " ".join(message.split())[:300]})
+errors = [r for r in rows if r["level"] in ("error", "fatal")]
+print(json.dumps({
+    "errors": len(errors),
+    "total": len(rows),
+    "messages": [r["message"] for r in errors[:3]],
+}))
+'''
+
+SCHEMA_PATH = "/tmp/.harness_ifc_check.py"
+
+
+async def schema_checks(session, rows: list[dict]) -> list[dict]:
+    """Validates binary deliverables with the container's own schema tools.
+
+    A model file that fails its schema is not a near miss: the grader discards
+    the whole deliverable, so the harness has to find that out itself and repair
+    it rather than trust the model's claim that the file is finished.
+
+    Args:
+      session: Active task session.
+      rows: Register rows naming deliverable paths.
+
+    Returns:
+      One check dictionary per distinct IFC deliverable.
+    """
+    paths = []
+    for row in rows:
+        path = (row.get("deliverable") or "").strip()
+        if path.lower().endswith(".ifc") and path not in paths:
+            paths.append(path)
+    if not paths:
+        return []
+    try:
+        await session.write_file(SCHEMA_PATH, IFC_CHECK)
+    except (taskbridge.TaskError, taskbridge.Cancelled):
+        return []
+    results = []
+    for path in paths[:3]:
+        base = {
+            "id": "SCHEMA",
+            "requirement": f"{path} passes IFC4 schema (EXPRESS) validation",
+            "source": "schema validator",
+            "verifier": "ifc_schema",
+        }
+        try:
+            result = await session.exec(
+                f"python3 {SCHEMA_PATH} {sh(path)} 2>&1", timeout_sec=180
+            )
+        except (taskbridge.TaskError, taskbridge.Cancelled):
+            results.append({**base, "severity": register.WARN,
+                            "detail": "could not run the schema validator"})
+            continue
+        payload = None
+        for line in reversed((result.get("output") or "").splitlines()):
+            if line.startswith("{"):
+                with contextlib.suppress(ValueError):
+                    payload = json.loads(line)
+                    break
+        if payload is None:
+            results.append({**base, "severity": register.WARN,
+                            "detail": "the schema validator printed no verdict"})
+        elif payload.get("open_error"):
+            results.append({**base, "severity": register.FAIL,
+                            "detail": f"cannot open it: {payload['open_error']}"})
+        elif payload.get("errors"):
+            results.append({**base, "severity": register.FAIL,
+                            "detail": " ".join(payload.get("messages") or [])})
+        else:
+            results.append({**base, "severity": register.PASS,
+                            "detail": f"{payload.get('total', 0)} validation messages, none an error"})
+    return results
 
 
 async def summarize(session, rows, checks, register_error, started) -> str:

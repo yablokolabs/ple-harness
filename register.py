@@ -215,6 +215,8 @@ def same_number(a: float, b: float, rel: float = 5e-3) -> bool:
       True when the values agree to within `rel` relative or at 3 significant
       digits, whichever is looser.
     """
+    if not (math.isfinite(a) and math.isfinite(b)):
+        return False
     if a == b:
         return True
     scale = max(abs(a), abs(b), 1e-12)
@@ -309,7 +311,8 @@ def _check_row(row: dict, files: dict[str, str]) -> dict:
                     "detail": "no deliverable to check the requirement against"}
         for name in scope:
             for found in (_NUM.findall(files[name]) or []):
-                if same_number(parse_number(found) or float("nan"), target):
+                value = parse_number(found)
+                if value is not None and same_number(value, target):
                     return {**base, "severity": PASS,
                             "detail": f"{target:g} appears in {name}"}
         return {**base, "severity": FAIL,
